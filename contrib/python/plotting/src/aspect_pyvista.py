@@ -15,6 +15,9 @@ __all__ = ["camera_translate","add_arrow_glyphs","render_2d"]
 # This dictionary can be updated with more entries for fields as needed
 SCALARS_TO_FULLNAME = {
     "T":"Temperature (K)",
+    "density": "Density (kg/m^3)",
+    "p": "Pressure (Pa)",
+    "viscosity": "Viscosity (Pa·s)"
 }
 
 DEFAULT_SCALAR_BAR_ARGS = {
@@ -59,13 +62,14 @@ def add_arrow_glyphs(
         mesh: pv.DataSet,
         arrows_field:str | None = "velocity",
         arrows_cmap:matplotlib.colors.ListedColormap | None = cm.imola,
-        arrows_scale:float | None = 0.08,
+        arrows_scale:float | tuple[float, float] | None = 0.08,
         arrows_normalize:np.ndarray | None = None,
-        size:float | None = None)-> None:
+        size:float | None = None,
+        apply_cropping:bool=True)-> None:
     """Adds direction arrow glyphs for a vector field to a pyvista plotter.
 
     Draws arrow glyphs oriented along the vector field (e.g. the
-    velocity) and scaled by the field's median magnitude. 
+    velocity) and sized according to ``arrows_scale``.
     The glyph actor is added to the plotter in place, so this can be
     called on the plotter object returned by ``render_2d``.
 
@@ -77,14 +81,25 @@ def add_arrow_glyphs(
         arrows_field: Name of the vector field the arrows represent. By default,
             the velocity of the solution is used.
         arrows_cmap: Colormap for the arrows.
-        arrows_scale: Maximum arrow length as a fraction of the domain size.
+        arrows_scale: Arrow size control, either as a float or a tuple
+            ``(min_scale, max_scale)``. Both forms are fractions of the domain
+            size. If a float, arrow lengths are proportional to the field
+            magnitude, with the median magnitude mapping to this value. If a
+            tuple, the arrow scale is linearly interpolated between
+            ``min_scale`` and ``max_scale``: the smallest field magnitude maps
+            to ``min_scale`` and the largest to ``max_scale``.
         arrows_normalize: Optional vector array (e.g. the velocity of
-            another run) whose median magnitude normalizes arrow sizes, so
-            arrows from two panels with different magnitudes compare visually.
+            another run) whose magnitudes set the arrow sizes instead of the
+            plotted field's, so arrows from two panels with different
+            magnitudes compare visually. With a float ``arrows_scale``, the
+            normalize array's median magnitude maps to that value; with a
+            tuple, its magnitude range maps onto ``(min_scale, max_scale)``.
         size: Domain size in model units, used to scale the arrow lengths.
             Defaults to the mesh's own size. Pass the original domain size
             explicitly if the mesh has been rescaled (e.g. shrunk to make room
             for a scalar bar).
+        apply_cropping: If true, tightly crop the arrows to the borders of the mesh.
+            
 
     Returns:
         None
@@ -93,7 +108,6 @@ def add_arrow_glyphs(
     if (size is None):
         size = max(mesh.bounds[1] - mesh.bounds[0], mesh.bounds[3] - mesh.bounds[2])
 
-    # median magnitude of the field for arrow scaling
     if (arrows_normalize is None):
         if arrows_field not in mesh.point_data and arrows_field not in mesh.cell_data:
             available = ", ".join(list(mesh.point_data) + list(mesh.cell_data)) or "(none)"
@@ -105,13 +119,43 @@ def add_arrow_glyphs(
     else:
         arrows_variable = arrows_normalize
     arrows_mag = np.linalg.norm(arrows_variable, axis=1)
-    arrows_median = float(np.median(arrows_mag[arrows_mag > 0])) if np.any(arrows_mag > 0) else 1.0
-    arrows = mesh.glyph(scale=arrows_field, factor=(arrows_scale*size) / arrows_median, orient=arrows_field, tolerance=0.03)
+
+    if (isinstance(arrows_scale, tuple)):
+        arrows_scale_min, arrows_scale_max = arrows_scale
+        # np.interp returns max_scale for all-equal magnitudes, keeping uniform fields visible.
+        arrows_scale_values = np.interp(arrows_mag,
+                                        [arrows_mag.min(), arrows_mag.max()],
+                                        [arrows_scale_min, arrows_scale_max]) * size
+
+        # Set temporary fields which are used to plot the arrow glyphs
+        mesh.point_data["arrow_glyph_scale"] = arrows_scale_values
+        mesh.point_data["arrow_glyph_magnitude"] = arrows_mag
+
+        arrows = mesh.glyph(scale="arrow_glyph_scale", factor=1.0, orient=arrows_field, tolerance=0.03)
+
+        # Color arrows by magnitude
+        arrows.set_active_scalars("arrow_glyph_magnitude")
+        
+        # Delete the temporary fields
+        del mesh.point_data["arrow_glyph_scale"]
+        del mesh.point_data["arrow_glyph_magnitude"]
+    else:
+        # median magnitude of the field for arrow scaling
+        arrows_median = float(np.median(arrows_mag[arrows_mag > 0])) if np.any(arrows_mag > 0) else 1.0
+        arrows = mesh.glyph(scale=arrows_field, factor=(arrows_scale*size) / arrows_median, orient=arrows_field, tolerance=0.03)
+
+    if (apply_cropping == True):
+        # bounds_z_padding is a copy of the mesh bounds so that clip_box
+        # doesn't clip everything when called on a 2D plane.
+        bounds_z_padding = mesh.bounds._replace(z_min=-5, z_max=5)
+        arrows = arrows.clip_box(bounds_z_padding, invert=False)
+
     glyph_actor = plotter.add_mesh(arrows, cmap=arrows_cmap, show_scalar_bar=False,clim=[0,np.max(arrows_mag)])
     # Setting use_bounds to false here allows the camera to cleanly crop out the arrows
     # when using plotter.camera.tight(). This is noticeable when not drawing
     # scalar bars.
-    glyph_actor.use_bounds = False
+    glyph_actor.use_bounds = False        
+
 
 def render_2d(
               mesh: pv.DataSet,
@@ -131,6 +175,7 @@ def render_2d(
               y_title:str  = "Y Axis(m)",
               n_x_labels:int = 6,
               n_y_labels:int = 6,
+              log_scale:bool = False,
               background_color="white")-> tuple[pv.Plotter, pv.DataSet]:
     """Returns a pyvista plotter containing a 2D render of a pyvista mesh, together
     with the mesh as drawn by the plotter. Rendering is done offscreen. A scalar bar
@@ -169,6 +214,10 @@ def render_2d(
         n_y_labels: Number of y-axis tick labels.
         background_color: Background color of the rendered image.
         bounds_enable: Draw the bounds around the mesh or not.
+        log_scale: If true, the scalar field is transformed with a base-10
+            logarithm before plotting, so the colorscale is linear in decades.
+            The scalar bar then shows the log values (e.g. 0..6 for a field
+            spanning 1 to 1e6). The field must be strictly positive.
 
     Returns:
         tuple[pv.Plotter, pv.DataSet]:
@@ -191,6 +240,17 @@ def render_2d(
     if (clim==None):
         clim = [mesh[scalars].min(), mesh[scalars].max()]
 
+    if (log_scale == True):
+        # The log transform must happen on a copy so the caller's mesh is untouched.
+        if (mesh[scalars].min() <= 0):
+            raise ValueError(
+                f"log_scale=True requires the field {scalars!r} to be strictly positive, "
+                f"but its minimum is {mesh[scalars].min()}."
+            )
+        mesh = mesh.copy()
+        mesh.point_data[scalars] = np.log10(mesh.point_data[scalars])
+        clim = [np.log10(clim[0]), np.log10(clim[1])]
+
     # Make room for the scalar bar if there is one
     if (scalarbar_enable == True):
         mesh = mesh.scale(0.80)
@@ -201,9 +261,14 @@ def render_2d(
         if (scalarbar_enable == True):
             mesh_grid.scale(0.80)
 
-    # If no sargs is passed, copy the default sargs.
+    # If no sargs is passed, shallow copy the default sargs. Otherwise, 
+    # shallow copy the sargs passed in. This lets you pass the same sargs
+    # object into multiple calls of render_2d.
     if sargs is None:
-        sargs = dict(DEFAULT_SCALAR_BAR_ARGS) 
+        sargs = dict(DEFAULT_SCALAR_BAR_ARGS)
+    else:
+        sargs = dict(sargs)
+
     # If the scalar bar argument dictionary title is set to None,
     # set it to the value of the scalars by default.
     if (sargs.get("title") is None):
