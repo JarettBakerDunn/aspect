@@ -8,6 +8,7 @@ from typing import Any, Sequence
 import numpy as np
 import pyvista as pv
 import matplotlib.colors
+import vtkmodules.vtkCommonCore
 from cmcrameri import cm
 
 __all__ = ["camera_translate","add_arrow_glyphs","render_2d"]
@@ -147,7 +148,7 @@ def add_arrow_glyphs(
     if (apply_cropping == True):
         # bounds_z_padding is a copy of the mesh bounds so that clip_box
         # doesn't clip everything when called on a 2D plane.
-        bounds_z_padding = mesh.bounds._replace(z_min=-5, z_max=5)
+        bounds_z_padding = mesh.bounds._replace(z_min=-size, z_max=size)
         arrows = arrows.clip_box(bounds_z_padding, invert=False)
 
     glyph_actor = plotter.add_mesh(arrows, cmap=arrows_cmap, show_scalar_bar=False,clim=[0,np.max(arrows_mag)])
@@ -216,8 +217,9 @@ def render_2d(
         bounds_enable: Draw the bounds around the mesh or not.
         log_scale: If true, the scalar field is transformed with a base-10
             logarithm before plotting, so the colorscale is linear in decades.
-            The scalar bar then shows the log values (e.g. 0..6 for a field
-            spanning 1 to 1e6). The field must be strictly positive.
+            The scalar bar ticks then read the actual field values in
+            exponential notation (e.g. 1e0, 1e1, ..., 1e6 for a field spanning
+            1 to 1e6). The field must be strictly positive.
 
     Returns:
         tuple[pv.Plotter, pv.DataSet]:
@@ -276,6 +278,24 @@ def render_2d(
 
     mesh_actor = plotter.add_mesh(mesh, scalars=scalars, cmap=cmap, clim=clim,
                     lighting=False, show_scalar_bar=scalarbar_enable,scalar_bar_args=sargs)
+
+    if (log_scale and scalarbar_enable):
+        # The plotted data is log10-transformed, so the scalar bar's tick
+        # positions are log values. Set custom labels at those positions with a
+        # format string that reads them as powers of ten, so the ticks show the
+        # actual field values (1e0, 1e1, ...) rather than the log values.
+        log_range = np.arange(np.floor(clim[0]), np.ceil(clim[1]) + 1)
+        # A field spanning many decades would create one label per decade; thin
+        # the labels so the scalar bar stays readable.
+        if len(log_range) > 10:
+            log_range = log_range[::len(log_range) // 10]
+        vtk_labels = vtkmodules.vtkCommonCore.vtkDoubleArray()
+        for log_value in log_range:
+            vtk_labels.InsertNextValue(float(log_value))
+        scalar_bar_actor = plotter.scalar_bars[sargs["title"]]
+        scalar_bar_actor.use_custom_labels = True
+        scalar_bar_actor.SetCustomLabels(vtk_labels)
+        scalar_bar_actor.label_format = "1e%.0f"
     if (grid_enable):
         grid_actor = plotter.add_mesh(mesh_grid, color="ivory_black", style="wireframe",line_width=0.3, opacity=1)
     
